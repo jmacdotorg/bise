@@ -22,6 +22,7 @@ Readonly my $DEFAULT_REGULAR_INTERVAL_DAYS => 1;
 Readonly my $DEFAULT_DATE_FORMAT => '%B %d';
 Readonly my $DEFAULT_CONFIG_PATH => "$FindBin::Bin/../conf/conf.yaml";
 Readonly my $DEFAULT_DAYS_TO_CONSIDER => 14;
+Readonly my $SECONDS_PER_DAY => 86_400;
 
 my %options;
 getopts( 'jmc:', \%options);
@@ -32,13 +33,19 @@ $config_ref->{ regular_interval_days } ||= $DEFAULT_REGULAR_INTERVAL_DAYS;
 $config_ref->{ date_format } ||= $DEFAULT_DATE_FORMAT;
 $config_ref->{ days_to_consider } ||= $DEFAULT_DAYS_TO_CONSIDER;
 
-# Bot agent-string pattern list based on
+# Bot agent-string pattern list originally based on
 # https://www.sumologic.com/apache/identifying-robots-with-apache-logs/
+#
+# NB: 'Feedly' is deliberately NOT listed here. Feedly is a feed aggregator
+# that reports its subscriber count ("...; N subscribers; ..."), so it is
+# handled by the aggregator branch below and must not be discarded as a bot.
+# Listing it here was a latent trap: if Feedly ever dropped its count string,
+# its readers would silently vanish from every report.
 Readonly my @BOT_REGEXES => (
 '[Bb]ot\b', '[Ff]etcher\b', '[Ss]pider\b', '[Cc]rawler\b',
 'AskJeeves', 'Digger', 'Lycos', 'Inktomi Slurp', 'Yahoo', 'Nutch',
 'BingPreview', 'Mediapartners-Google', 'proximic', 'Ezooms', 'AddThis.com',
-'facebookexternalhit', 'MetaURI', 'GoogleProducer', 'RockmeltEmbedder', 'Feedly',
+'facebookexternalhit', 'MetaURI', 'GoogleProducer', 'RockmeltEmbedder',
 );
 
 my @reports;
@@ -55,6 +62,11 @@ my $two_weeks_ago = $now->clone->subtract( days => $config_ref->{days_to_conside
 my $parser = Apache::Log::Parser->new (fast => 1);
 my $strp = DateTime::Format::Strptime->new( pattern => '%d/%b/%Y:%H:%M:%S %z' );
 
+# The earliest and latest log timestamps actually seen within the window.
+# Used to report the true span of data considered, rather than blithely
+# claiming the full requested window even when the logs don't reach that far.
+my ( $data_earliest, $data_latest );
+
 my $done_reading = 0;
 for my $log_filename (@log_files) {
     last if $done_reading;
@@ -67,7 +79,10 @@ for my $report (@reports) {
     my $hits_ref = $report->{hits};
     for my $ip (keys %$hits_ref ) {
         $total += $$hits_ref{$ip}{count};
-        if ( int($$hits_ref{$ip}{latest}->subtract_datetime_absolute($$hits_ref{$ip}{earliest})->seconds / 62400 ) >= $config_ref->{regular_interval_days} ) {
+        my $span_days = $$hits_ref{$ip}{latest}
+            ->subtract_datetime_absolute($$hits_ref{$ip}{earliest})
+            ->seconds / $SECONDS_PER_DAY;
+        if ( $span_days >= $config_ref->{regular_interval_days} ) {
         	$regular_total += $$hits_ref{$ip}{count};
         }
     }
@@ -80,10 +95,17 @@ for my $report (@reports) {
 # Otherwise, they get human-readable tabular output.
 if ( $options{j} ) {
     my %output = (
-        start_time => "$two_weeks_ago",
-        end_time => "$now",
+        # The window we were asked to consider...
+        window_start => "$two_weeks_ago",
+        window_end => "$now",
+        # ...and the span of log data actually found within it.
+        data_start => $data_earliest ? "$data_earliest" : undef,
+        data_end => $data_latest ? "$data_latest" : undef,
         reports => [],
     );
+    # Retain the original key names for backward compatibility.
+    $output{start_time} = $output{window_start};
+    $output{end_time} = $output{window_end};
     for my $report ( @reports ) {
         push @{ $output{reports} }, {
             label => $report->{config}{label},
@@ -97,7 +119,12 @@ if ( $options{j} ) {
 else {
     my ($header, $uniques, $regulars);
 
-    say $two_weeks_ago->strftime($config_ref->{date_format}) . ' - ' . $now->strftime($config_ref->{date_format});
+    # Report the actual span of data considered, not merely the requested
+    # window: if the logs don't reach back a full $days_to_consider days, say
+    # so rather than implying coverage we don't have.
+    my $span_start = $data_earliest // $two_weeks_ago;
+    my $span_end   = $data_latest   // $now;
+    say $span_start->strftime($config_ref->{date_format}) . ' - ' . $span_end->strftime($config_ref->{date_format});
     format STDOUT_TOP =
 Source                 Uniques Regulars
 ---------------------------------------
@@ -163,6 +190,10 @@ sub process_log_file {
             $done_reading = 1;
             last;
         }
+
+        # Track the true span of data we actually consider.
+        $data_earliest = $time if !$data_earliest || $time < $data_earliest;
+        $data_latest   = $time if !$data_latest   || $time > $data_latest;
 
         my $agent = $log->{agent};
         my $ip    = $log->{rhost};
