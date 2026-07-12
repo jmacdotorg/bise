@@ -57,6 +57,20 @@ The example output at the top of this document displays five such reports, and t
 
 See "Configuration", below, for more information.
 
+## Telling humans from robots
+
+Bise's oldest defense against counting robots is a denylist of User-Agent patterns. That was mostly sufficient in a world where automated clients politely identified themselves as bots. It is no longer sufficient on its own: much automated traffic now arrives wearing an ordinary browser's User-Agent, so a denylist can't see it. Bise adds two behavioral defenses for this.
+
+**Swarm detection.** When some number of distinct IP addresses (25 by default; see `swarm_min_ips`) all share a single User-Agent while each fetching the same single page, Bise treats them as one distributed scraper rather than as that many readers, and disregards every IP in the group. A short note about each disregarded swarm is printed to standard error.
+
+**Human corroboration.** Any report row may set `require_human: true`. On such a row, a per-IP hit is counted only if that IP showed some positive sign of being a human with a browser *somewhere* in the considered window: it fetched a favicon, arrived via a real referer, or viewed two or more distinct pages. This is meant for rows that match ordinary web-page reads. Do **not** set it on feed rows (RSS/JSON), because feed readers legitimately show none of those page-browsing signals and would be wrongly excluded. Aggregators, which are keyed by User-Agent and report their own reach, are never subject to either defense.
+
+## Blogs that share a log file
+
+By default Bise assumes each blog has its own log file. If a blog instead shares a virtual host's access log with the rest of a site (for example, a blog served at `example.com/notes`), set `path_prefix` to the blog's path (e.g. `/notes`). Bise will then ignore any request whose path falls outside that prefix, so the blog isn't credited with the whole site's traffic. Favicon fetches are still observed regardless of prefix, since they inform human corroboration and live at the site root.
+
+See "Configuration", below, for more information.
+
 ## Project status
 
 Super-duper alpha. As of early 2018 I've only just started using this tool myself, and I'm still working on determining what shape it wants to be. Every facet of it is highly susceptive to abrupt change while this happens.
@@ -92,6 +106,8 @@ For every sufficiently recent log-line associated with a non-error HTTP response
 If the request came from a human or reader-reporting aggregator, Bise then runs the request past every user-defined test, each of which corresponds to a single row in the final output table. Every positive result from a unique IP (for human visitors) or a unique user-agent (for aggregators) gets added to the "Uniques" total for that test.
 
 Furthermore, Bise stores the earliest and latest timestamps for each positive test result per visitor. It then uses this data to count the subset of "regular" visitors, versus those who only swung by the blog once.
+
+Because a User-Agent denylist no longer catches all automated traffic, Bise applies two further filters to per-IP (human) hits before counting them: it disregards IPs belonging to a detected scraper swarm, and, on any row that sets `require_human`, it counts only IPs that showed positive evidence of being human. See "Telling humans from robots", above. Aggregator counts are exempt from both.
 
 ## Apologia
 

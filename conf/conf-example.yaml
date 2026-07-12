@@ -13,9 +13,16 @@
 #              that whitespace is ignored and comments are allowed (as you can
 #              see in the chatty examples below).
 #
-#   test:      The text of the comparison we'll make with the given server-log 
+#   test:      The text of the comparison we'll make with the given server-log
 #              entry. For test_type "path", this should be a literal string.
 #              For every other test_type, this should be a regular expression.
+#
+#   require_human: (Optional.) If true, this row counts a per-IP hit only when
+#              that IP showed a positive sign of being a human with a browser
+#              (a favicon fetch, a real referer, or two or more distinct page
+#              views). Use it on ordinary web-page rows; do NOT use it on feed
+#              rows, whose readers show none of those signals. See the "Telling
+#              humans from robots" section of the README.
 #
 reports:
     - label: All visitors
@@ -57,3 +64,15 @@ reports:
 # other than the default of 1.
 #
 # regular_interval_days: 1
+#
+# Uncomment and set "path_prefix" if this blog shares a virtual host's access
+# log with the rest of a site. Bise will then ignore any request whose path
+# falls outside the prefix. Omit it entirely for a dedicated per-blog log.
+#
+# path_prefix: /notes
+#
+# Uncomment and set "swarm_min_ips" to change how many distinct IPs must share a
+# single User-Agent on a single page before Bise treats them as one distributed
+# scraper and disregards them. Defaults to 25.
+#
+# swarm_min_ips: 25

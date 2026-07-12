@@ -1,0 +1,13 @@
+# Test config exercising path_prefix, swarm detection, and require_human.
+path_prefix: /blog
+swarm_min_ips: 3
+days_to_consider: 365000
+regular_interval_days: 1
+reports:
+    - label: Any post
+      test_type: path_regex
+      test: /blog/.*html
+      require_human: true
+    - label: Feed
+      test_type: path
+      test: /blog/atom.xml
