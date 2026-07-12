@@ -41,11 +41,26 @@ $config_ref->{ days_to_consider } ||= $DEFAULT_DAYS_TO_CONSIDER;
 # handled by the aggregator branch below and must not be discarded as a bot.
 # Listing it here was a latent trap: if Feedly ever dropped its count string,
 # its readers would silently vanish from every report.
+#
+# The generic '[Bb]ot\b', '[Ss]pider\b', '[Ff]etcher\b' and '[Cc]rawler\b'
+# patterns already catch most modern self-identifying crawlers, including the
+# recent wave of LLM data harvesters (GPTBot, ClaudeBot, CCBot, Bytespider,
+# Amazonbot, PetalBot, Applebot, PerplexityBot, and so on). The second group
+# below adds automation clients and HTTP libraries that do NOT announce
+# themselves with 'bot'/'spider'/etc. Deliberately omitted: 'Java' and
+# 'okhttp'/'Dalvik', which are also used by legitimate feed readers and mobile
+# apps. Note that scrapers wearing a spoofed *browser* User-Agent evade any
+# denylist; those are caught behaviorally (see the swarm/corroboration logic).
 Readonly my @BOT_REGEXES => (
 '[Bb]ot\b', '[Ff]etcher\b', '[Ss]pider\b', '[Cc]rawler\b',
 'AskJeeves', 'Digger', 'Lycos', 'Inktomi Slurp', 'Yahoo', 'Nutch',
 'BingPreview', 'Mediapartners-Google', 'proximic', 'Ezooms', 'AddThis.com',
 'facebookexternalhit', 'MetaURI', 'GoogleProducer', 'RockmeltEmbedder',
+# Automation clients / HTTP libraries and notable non-"bot"-named agents:
+'Go-http-client', 'python-requests', 'Python-urllib', 'aiohttp', 'Scrapy',
+'libwww-perl', 'curl/', 'Wget', 'Apache-HttpClient', 'Datanyze', 'Sogou',
+'Yandex', 'anthropic-ai', 'ChatGPT-User', 'meta-externalagent', 'Expanse',
+'Censys', 'zgrab', 'masscan', 'HeadlessChrome', 'PhantomJS',
 );
 
 my @reports;
