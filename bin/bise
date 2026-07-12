@@ -23,6 +23,9 @@ Readonly my $DEFAULT_DATE_FORMAT => '%B %d';
 Readonly my $DEFAULT_CONFIG_PATH => "$FindBin::Bin/../conf/conf.yaml";
 Readonly my $DEFAULT_DAYS_TO_CONSIDER => 14;
 Readonly my $SECONDS_PER_DAY => 86_400;
+# How many distinct IPs must share a single User-Agent on a single page before
+# we treat them as a distributed scraper swarm rather than that many readers.
+Readonly my $DEFAULT_SWARM_MIN_IPS => 25;
 
 my %options;
 getopts( 'jmc:', \%options);
@@ -32,6 +35,11 @@ my $config_ref = LoadFile( $options{c} );
 $config_ref->{ regular_interval_days } ||= $DEFAULT_REGULAR_INTERVAL_DAYS;
 $config_ref->{ date_format } ||= $DEFAULT_DATE_FORMAT;
 $config_ref->{ days_to_consider } ||= $DEFAULT_DAYS_TO_CONSIDER;
+$config_ref->{ swarm_min_ips } ||= $DEFAULT_SWARM_MIN_IPS;
+# path_prefix is optional and has no default; when unset, no path filtering
+# happens and Bise behaves as it always has (suitable for a dedicated per-blog
+# logfile). Set it when a blog shares a vhost's log with other content, e.g.
+# path_prefix: /notes
 
 # Bot agent-string pattern list originally based on
 # https://www.sumologic.com/apache/identifying-robots-with-apache-logs/
@@ -82,23 +90,76 @@ my $strp = DateTime::Format::Strptime->new( pattern => '%d/%b/%Y:%H:%M:%S %z' );
 # claiming the full requested window even when the logs don't reach that far.
 my ( $data_earliest, $data_latest );
 
+# Behavioral evidence gathered across the whole window, used to tell apparent
+# humans from scrapers that wear a browser User-Agent (which no denylist can
+# catch). All keyed by remote IP.
+my %favicon_ip;      # ip => 1, if it ever fetched a favicon (a browser tell)
+my %referred_ip;     # ip => 1, if it ever arrived with a real referer
+my %ip_pages;        # ip => { path => 1 }, distinct blog pages it viewed
+my %swarm_members;   # "path\tagent" => { ip => 1 }, for swarm detection
+
+# Populated after reading: IPs that are part of a detected swarm, and a
+# closure that judges whether a given IP shows positive signs of being human.
+my %swarm_ip;
+my $is_trusted_human;
+
+# Optional path prefix restricting which requests count toward the blog (for
+# blogs that share a vhost's log). Normalized to have no trailing slash.
+my $path_prefix = $config_ref->{path_prefix};
+$path_prefix =~ s{/$}{} if defined $path_prefix;
+
 my $done_reading = 0;
 for my $log_filename (@log_files) {
     last if $done_reading;
     process_log_file( $log_filename );
 }
 
+# A "swarm" is many distinct IPs sharing one User-Agent on one page: the
+# signature of a distributed scraper (e.g. an LLM harvester) whose members each
+# fetch a single page once. Every IP in such a group is disregarded outright.
+for my $key ( keys %swarm_members ) {
+    my @ips = keys %{ $swarm_members{$key} };
+    next unless @ips >= $config_ref->{swarm_min_ips};
+    $swarm_ip{$_} = 1 for @ips;
+    my ( $path ) = split /\t/, $key;
+    warn sprintf(
+        "Note: disregarding a %d-IP scraper swarm (one User-Agent) on %s\n",
+        scalar(@ips), $path
+    );
+}
+
+# An IP shows positive evidence of being human if it fetched a favicon, arrived
+# via a real referer, or browsed more than one distinct page. (A lone,
+# referer-less, single-page hit from a browser UA is exactly what a spoofed
+# scraper looks like, so it earns no trust.) Swarm members never qualify.
+$is_trusted_human = sub {
+    my ( $ip ) = @_;
+    return 0 if $swarm_ip{$ip};
+    return 1 if $favicon_ip{$ip};
+    return 1 if $referred_ip{$ip};
+    return 1 if keys %{ $ip_pages{$ip} || {} } >= 2;
+    return 0;
+};
+
 for my $report (@reports) {
     my $total = 0;
     my $regular_total = 0;
+    my $require_human = $report->{config}{require_human};
     my $hits_ref = $report->{hits};
-    for my $ip (keys %$hits_ref ) {
-        $total += $$hits_ref{$ip}{count};
-        my $span_days = $$hits_ref{$ip}{latest}
-            ->subtract_datetime_absolute($$hits_ref{$ip}{earliest})
+    for my $key (keys %$hits_ref ) {
+        my $hit = $hits_ref->{$key};
+        # Behavioral gating applies only to per-IP (human) hits, never to
+        # aggregators, which are keyed by User-Agent and report their own reach.
+        if ( $hit->{is_ip} ) {
+            next if $swarm_ip{$key};   # always drop known scraper swarms
+            next if $require_human && !$is_trusted_human->( $key );
+        }
+        $total += $hit->{count};
+        my $span_days = $hit->{latest}
+            ->subtract_datetime_absolute($hit->{earliest})
             ->seconds / $SECONDS_PER_DAY;
         if ( $span_days >= $config_ref->{regular_interval_days} ) {
-        	$regular_total += $$hits_ref{$ip}{count};
+        	$regular_total += $hit->{count};
         }
     }
     $report->{total} = $total;
@@ -215,6 +276,20 @@ sub process_log_file {
         my $path  = $log->{path};
         my $referer = $log->{referer};
 
+        # A favicon fetch is a browser tell, and it lives at the site root
+        # rather than under any blog prefix, so record it before filtering.
+        if ( defined $path && $path =~ /favicon/i ) {
+            $favicon_ip{$ip} = 1;
+            next;
+        }
+
+        # If a path prefix is configured, ignore everything outside it, so a
+        # blog sharing a vhost's log isn't credited with the whole site's hits.
+        if ( defined $path_prefix ) {
+            next unless $path eq $path_prefix
+                     || index( $path, "$path_prefix/" ) == 0;
+        }
+
         # If this is a helpful aggregator, note how many readers it mentions,
         # and then treat its agent string as our storage key,
         # Otherwise, assume one reader, keyed by IP address -- and also check
@@ -222,13 +297,16 @@ sub process_log_file {
         # recording.
         my $hit_key;
         my $reader_count;
+        my $is_ip_key;
         if ($agent =~ /^(.*)\b(\d+) (subscriber|reader)/) {
             $reader_count = $2;
             $hit_key = $1;
+            $is_ip_key = 0;
         }
         else {
             $reader_count = 1;
             $hit_key = $ip;
+            $is_ip_key = 1;
             my $bot_found = 0;
             foreach (@BOT_REGEXES) {
                 if ($agent =~ /$_/) {
@@ -237,6 +315,19 @@ sub process_log_file {
                 }
             }
             next if $bot_found;
+
+            # Gather behavioral evidence about this apparent human. A real
+            # referer is a positive signal; visiting distinct pages is another;
+            # and many IPs sharing this exact (page, agent) pair betray a swarm.
+            if ( defined $referer && length $referer && $referer ne '-' ) {
+                $referred_ip{$ip} = 1;
+            }
+            if ( $path =~ /\.html?$/ || $path =~ m{/$} || $path =~ m{/tags/} ) {
+                $ip_pages{$ip}{$path} = 1;
+            }
+            if ( $path =~ /\.html?$/ ) {
+                $swarm_members{"$path\t$agent"}{$ip} = 1;
+            }
         }
 
         # Run through all our reports' tests.
@@ -262,6 +353,7 @@ sub process_log_file {
                 }
                 $report->{hits}{$hit_key}{earliest} = $time;
                 $report->{hits}{$hit_key}{count} = $reader_count;
+                $report->{hits}{$hit_key}{is_ip} = $is_ip_key;
             }
         }
     }
